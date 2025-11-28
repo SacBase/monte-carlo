@@ -1,0 +1,99 @@
+/**
+ * This program integrates f on a square domain, using a Monte-Carlo method.
+ * Note: reductions / folds are not supported for the cuda-target as of
+ * November 2025. A merge request is in preparation.
+ **/
+
+use Array: all;
+use StdIO: all;
+use Math: all;
+use Xoshiro: all;
+use Benchmarking: all;
+
+inline
+double f(double x, double y)
+{
+  return sin(x + y);
+}
+
+double analytic_result(double[2] lb, double[2] ub)
+{
+  return -sin(ub[0] + ub[1]) + sin(ub[0] + lb[1]) -
+        (-sin(lb[0] + ub[1]) + sin(lb[0] + lb[1]));
+}
+
+double, struct State256
+seq_monte_carlo(struct State256 seed, double[2] lb, double[2] ub, int trials)
+{
+  volume = prod(ub - lb);
+
+  /**
+   * It is appropiate to use a for-loop instead of a fold-loop, because this
+   * algorithm is inherently sequential.
+   **/
+  sum = 0.0;
+  for (i = 0; i < trials; i = i + 1) {
+    r1, seed = xoshiro256p(seed);
+    r2, seed = xoshiro256p(seed);
+    x        = to_uniform(r1, lb[0], ub[0]);
+    y        = to_uniform(r2, lb[1], ub[1]);
+    sum     += f(x, y);
+  }
+  
+  return (volume / tod(trials) * sum, seed);
+}
+
+double, struct State256[p]
+monte_carlo_integrate(struct State256[p] seeds, double[2] lb, double[2] ub,
+                      int trials)
+{
+  /* The ugly primitive sel is because of a name-conflict issue with
+   * structs. */
+  partials, seeds = {[s] -> seq_monte_carlo(_sel_VxA_([s], seeds), lb, ub,
+                                            trials / p)
+                         | [s] < [p]};
+  return (sum(partials) / tod(p), seeds);
+}
+
+int main()
+{
+#if defined(SAC_TARGET_cuda)
+  num_threads = 100000;
+#elif defined(SAC_TARGET_mt_pth) 
+  num_threads = 100;
+#else
+  num_threads = 1;
+#endif
+
+  trials      = 1000000000;
+
+  lb = [1.0, 1.0];
+  ub = [2.0, 3.0];
+
+  printf("Integral of sin(x + y) on [%lf, %lf] x [%lf, %lf] with %d trials "
+         "and %d threads.\n",
+         lb[0], ub[0], lb[1], ub[1], trials, num_threads);
+
+  analytic                   = analytic_result(lb, ub);
+
+  i_seed = getInterval("monte", 2);
+  start(i_seed);
+  par_seeds = seed_arrl([num_threads], srand256());
+  end(i_seed);
+  time, unit = returnResultUnit(i_seed);
+  printf("Seeding took %f %s\n", time, unit);
+
+  i_monte = getInterval("monte", 1);
+  start(i_monte);
+
+  res_monte_carlo, par_seeds = monte_carlo_integrate(par_seeds, lb, ub, trials);
+
+  end(i_monte);
+  time, unit = returnResultUnit(i_monte);
+
+  printf("Simulation took %f %s\n", time, unit);
+  printf("Relative error compared to analytic result: %e\n",
+         abs(res_monte_carlo - analytic) / abs(analytic));
+
+  return 0;
+}
